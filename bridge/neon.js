@@ -29,7 +29,8 @@
 //     --max-rounds N       agent-mode tool rounds (default 12)
 //     --file PATH          read the prompt from a file
 //     --timeout SEC        per-turn timeout (default 600)
-//     --stall SEC          resend once if Gemini hasn't started replying after SEC (default 90; 0 = off)
+//     --stall SEC          if Gemini hasn't started replying after SEC, also send it once more on a fresh
+//                          page and use whichever answers first (default 90; 0 = off)
 //     --json               print the raw JSON result
 //   node neon.js result ID [--timeout SEC]   collect (or keep waiting for) an earlier request's answer
 //   node neon.js results                     recent requests and their status

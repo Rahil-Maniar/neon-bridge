@@ -176,16 +176,24 @@ function domToMarkdown() {
 // Attach files. Gemini only creates its hidden file input once the "Upload & tools" menu is opened,
 // so use the menu's "Upload files" item and its file chooser; fall back to an existing input.
 // The inputs exist only while that menu is open, so never rely on one being there beforehand.
+// The page can hold several matching elements, some of them hidden (e.g. two "Upload files" items,
+// the first one invisible), so always act on the first one that is actually visible.
+async function firstVisible(locator) {
+  const n = await locator.count();
+  for (let i = 0; i < n; i++) if (await locator.nth(i).isVisible().catch(() => false)) return locator.nth(i);
+  return null;
+}
+
 async function uploadFiles(page, files) {
-  const menu = page.locator(SEL.uploadMenu).first();
-  if (!(await menu.count())) {
+  const menu = await firstVisible(page.locator(SEL.uploadMenu));
+  if (!menu) {
     if (await page.locator(SEL.file).count()) return page.locator(SEL.file).first().setInputFiles(files, { timeout: 5000 });
     throw new BridgeError('LAYOUT', 'Upload button not found');
   }
   await menu.click(); await sleep(800);
-  const item = page.locator(SEL.uploadItem).first();
-  if (await item.count()) {
-    const [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null), item.click()]);
+  const item = await firstVisible(page.locator(SEL.uploadItem));
+  if (item) {
+    const [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null), item.click({ timeout: 10000 })]);
     if (chooser) return chooser.setFiles(files);
   }
   try {
@@ -302,6 +310,7 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
   if (s.busy) throw new BridgeError('BUSY', `Session "${name}" is already handling a request`);
   s.busy = true;
   let page = s.page;
+  let spare = null; // the original page, still watched after a stall resend
   try {
     const chatUrl = /\/app\/[0-9a-f]+/.test(page.url()) ? page.url() : null; // null = a new chat
     let before, abBefore;
@@ -334,17 +343,30 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
 
     const deadline = Date.now() + timeoutSec * 1000;
     let sentAt = Date.now(), resent = false;
-    while ((await page.locator(SEL.resp).count()) <= before) {
+    while (true) {
+      if ((await page.locator(SEL.resp).count()) > before) { // the resent copy (or the only one) answered
+        if (spare) { await spare.page.close().catch(() => {}); spare = null; }
+        break;
+      }
+      // After a resend, the original request is still being watched: Gemini is sometimes just slow,
+      // not stuck, and whichever page starts answering first wins.
+      if (spare && (await spare.page.locator(SEL.resp).count().catch(() => 0)) > spare.before) {
+        log('stall: the original request answered after all');
+        const extra = page;
+        page = s.page = spare.page; before = spare.before; abBefore = spare.abBefore; spare = null;
+        await extra.close().catch(() => {});
+        warnings[warnings.length - 1] += '; the original request answered first, so that answer is used';
+        break;
+      }
       if (Date.now() > deadline) throw new BridgeError('TIMEOUT', resent ? 'No reply started, even after resending once' : 'No reply started');
       // Gemini sometimes accepts a prompt and never answers it. Replies normally start within seconds,
-      // so after stallSec resend once on a fresh page (the same chat, or a new chat if it was new).
+      // so after stallSec also send it again on a fresh page (the same chat, or a new chat if it was new).
       if (!resent && stallSec > 0 && Date.now() - sentAt > stallSec * 1000) {
         resent = true;
-        log('stall: no reply after', stallSec, 's; resending in', chatUrl ? 'the same chat' : 'a new chat');
+        log('stall: no reply after', stallSec, 's; resending in', chatUrl ? 'the same chat' : 'a new chat', 'while still watching the original');
         warnings.push(`Gemini did not start replying within ${stallSec}s; resent the prompt once` + (chatUrl ? ' (it may appear twice in that chat)' : ' in a new chat'));
-        const old = page;
+        spare = { page, before, abBefore };
         page = s.page = await withUi(() => newGeminiPage(chatUrl));
-        await old.close().catch(() => {});
         await send();
         sentAt = Date.now();
         continue;
@@ -385,6 +407,7 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
     return { ok: true, answer: text, media: files, session: session || null, url: s.temp ? null : s.url, model, warnings, partial, ms: Date.now() - t0 };
   } finally {
     s.busy = false;
+    if (spare) await spare.page.close().catch(() => {}); // the resent request won (or both failed)
     if (!session) { sessions.delete(name); await page.close().catch(() => {}); }
   }
 }
