@@ -69,7 +69,7 @@ async function ensureDaemon() {
   if (await daemonUp()) return;
   if (!fs.existsSync(cfg.PROFILE)) throw Object.assign(new Error(`Not set up yet; run: node "${__filename}" setup`), { exit: 2 });
   ensurePlaywright(err);
-  err('starting daemon (hidden browser)...');
+  err(cfg.HEADLESS ? 'starting daemon (headless browser)...' : 'starting daemon (minimized browser)...');
   const p = spawn(process.execPath, [path.join(__dirname, 'server.js')], { detached: true, stdio: 'ignore', windowsHide: true });
   p.unref();
   for (let i = 0; i < 60; i++) { await sleep(500); if (await daemonUp()) return; }

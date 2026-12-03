@@ -10,6 +10,14 @@ let file = {};
 try { file = JSON.parse(fs.readFileSync(path.join(HOME, 'config.json'), 'utf8')); } catch {}
 
 const num = (env, key, def) => +(process.env[env] || file[key] || def);
+const bool = (env, key, def) => {
+  const v = process.env[env];
+  if (v !== undefined && v !== '') return !/^(0|false|no|off)$/i.test(v);
+  return typeof file[key] === 'boolean' ? file[key] : def;
+};
+// Use a visible browser window on desktop sessions so GPU compositing and focus events work normally;
+// fall back to headless on displayless Linux hosts.
+const defaultHeadless = process.platform === 'linux' && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY;
 
 function findBrowser() {
   const explicit = process.env.NEON_BROWSER || file.browserPath;
@@ -48,6 +56,7 @@ module.exports = {
   API_PORT: num('NEON_API_PORT', 'apiPort', 9334),
   IDLE_MIN: num('NEON_IDLE_MINUTES', 'idleMinutes', 45),
   STALL_SEC: num('NEON_STALL_SECONDS', 'stallSeconds', 90),
+  HEADLESS: bool('NEON_HEADLESS', 'headless', defaultHeadless),
   DEFAULT_MODEL: process.env.NEON_MODEL || file.model || 'Neon',
   GEMINI_URL: 'https://gemini.google.com/app',
   PLAYWRIGHT_VERSION: '1.49.1',
