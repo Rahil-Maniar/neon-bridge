@@ -1,4 +1,4 @@
-// neon-bridge daemon: keeps a hidden Chrome (dedicated, signed-in profile) alive and exposes the Gemini web app
+// neon-bridge daemon: keeps a dedicated, signed-in Chrome profile alive and exposes the Gemini web app
 // over a localhost-only HTTP API. Started automatically by neon.js; stops itself after an idle period.
 //   GET  /health                 -> {ok, sessions}
 //   GET  /sessions               -> [{name, url, temp, turns, live}]
@@ -18,13 +18,24 @@ const pw = resolvePlaywright();
 if (!pw) { console.error('playwright-core missing; run: node neon.js setup'); process.exit(1); }
 const { chromium } = pw;
 
-const SHOW = process.argv.includes('--show');
+const HEADLESS = process.argv.includes('--headless') ? true
+  : process.argv.includes('--show') ? false
+  : cfg.HEADLESS;
+// A normal (not headless) window, kept minimized so it never covers or takes focus from other apps.
+// --show keeps it on screen.
+const MINIMIZED = !HEADLESS && !process.argv.includes('--show');
+
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const spread = (min, max) => min + Math.random() * (max - min);
+const between = (min, max) => Math.floor(spread(min, max + 1));
+const pause = (min, max) => sleep(between(min, max));
+
 fs.mkdirSync(cfg.HOME, { recursive: true });
 const log = (...m) => { try { fs.appendFileSync(cfg.LOG, new Date().toISOString() + ' ' + m.join(' ') + '\n'); } catch {} };
 
-let browser, ctx, chromeProc, userAgent, lastActivity = Date.now();
+let browser, ctx, chromeProc, userAgent, userAgentMetadata, lastActivity = Date.now();
 const sessions = new Map(); // name -> {page, url, temp, model, lastUsed, turns, busy}
+const pointerPos = new WeakMap(); // page -> {x, y}
 let uiChain = Promise.resolve();
 // UI interactions (focus, typing, clicking) are serialized; waiting for replies runs in parallel.
 const withUi = fn => { const run = uiChain.then(fn, fn); uiChain = run.catch(() => {}); return run; };
@@ -36,27 +47,204 @@ function saveStore() {
   fs.writeFileSync(cfg.STORE, JSON.stringify(s, null, 1));
 }
 
+// Keep UA Client Hints metadata aligned with the overridden User-Agent when running headless.
+function buildClientHints(productOrUa) {
+  const m = String(productOrUa || '').match(/(?:Headless)?Chrome\/((\d+)\.[\d.]+)/);
+  const full = m ? m[1] : '131.0.0.0';
+  const major = m ? m[2] : '131';
+  const platform = process.platform === 'win32' ? 'Windows' : process.platform === 'darwin' ? 'macOS' : 'Linux';
+  const platformVersion = process.platform === 'win32' ? '15.0.0' : process.platform === 'darwin' ? '14.5.0' : '6.5.0';
+  const architecture = process.arch === 'arm64' ? 'arm' : 'x86';
+  const bitness = process.arch.includes('64') ? '64' : '32';
+  return {
+    brands: [
+      { brand: 'Not/A)Brand', version: '24' },
+      { brand: 'Chromium', version: major },
+      { brand: 'Google Chrome', version: major },
+    ],
+    fullVersionList: [
+      { brand: 'Not/A)Brand', version: '24.0.0.0' },
+      { brand: 'Chromium', version: full },
+      { brand: 'Google Chrome', version: full },
+    ],
+    platform,
+    platformVersion,
+    architecture,
+    model: '',
+    mobile: false,
+    bitness,
+    wow64: false,
+  };
+}
+
+// ---------- UI & editor interaction helpers ----------
+// Bring the tab to front only when hidden so Chrome doesn't throttle timers or focus events.
+async function ensureVisible(page) {
+  if (MINIMIZED) return; // bringToFront would restore the window over the user's apps
+  const visible = await page.evaluate(() => document.visibilityState === 'visible').catch(() => false);
+  if (!visible) await page.bringToFront();
+}
+
+// Smooth pointer transition so Material hover, ripple, and overlay focus handlers trigger reliably.
+async function movePointer(page, tx, ty) {
+  let cur = pointerPos.get(page);
+  if (!cur) {
+    cur = { x: spread(140, 480), y: spread(140, 360) };
+    await page.mouse.move(cur.x, cur.y);
+  }
+  const dist = Math.hypot(tx - cur.x, ty - cur.y);
+  const steps = Math.max(6, Math.min(24, Math.round(dist / spread(28, 52))));
+  const cx = (cur.x + tx) / 2 + spread(-1, 1) * Math.min(80, dist * 0.18);
+  const cy = (cur.y + ty) / 2 + spread(-1, 1) * Math.min(80, dist * 0.18);
+  for (let i = 1; i <= steps; i++) {
+    const u = i / steps;
+    const t = u * u * (3 - 2 * u);
+    const x = (1 - t) * (1 - t) * cur.x + 2 * (1 - t) * t * cx + t * t * tx + (i < steps ? spread(-1.2, 1.2) : 0);
+    const y = (1 - t) * (1 - t) * cur.y + 2 * (1 - t) * t * cy + t * t * ty + (i < steps ? spread(-1.2, 1.2) : 0);
+    await page.mouse.move(x, y);
+    await pause(6, 18);
+  }
+  pointerPos.set(page, { x: tx, y: ty });
+}
+
+async function clickElement(page, locator, { timeout = 10000 } = {}) {
+  await locator.scrollIntoViewIfNeeded({ timeout }).catch(() => {});
+  const box = await locator.boundingBox({ timeout }).catch(() => null);
+  if (!box || box.width < 2 || box.height < 2) return locator.click({ timeout });
+  const x = box.x + box.width * spread(0.25, 0.75);
+  const y = box.y + box.height * spread(0.28, 0.72);
+  await movePointer(page, x, y);
+  await pause(55, 160);
+  await page.mouse.down();
+  await pause(40, 105);
+  await page.mouse.up();
+}
+
+async function pressKey(page, key) {
+  await page.keyboard.down(key);
+  await pause(35, 90);
+  await page.keyboard.up(key);
+}
+
+async function insertLineBreak(page) {
+  await page.keyboard.down('Shift');
+  await pause(15, 40);
+  await page.keyboard.press('Enter');
+  await pause(15, 40);
+  await page.keyboard.up('Shift');
+}
+
+async function typeChunk(page, text) {
+  for (const ch of text) {
+    await page.keyboard.type(ch, { delay: between(16, 48) });
+    const wait = /[ ,.!?;:]/.test(ch) && Math.random() < 0.35 ? between(45, 115) : between(15, 58);
+    await sleep(wait);
+  }
+}
+
+// Quill's contenteditable editor can miss state updates when text is injected directly via fill();
+// dispatch keyboard input so Angular form bindings and the send button stay in sync.
+async function enterPrompt(page, input, prompt) {
+  const text = String(prompt).replace(/\r\n?/g, '\n');
+  await clickElement(page, input);
+  await pause(220, 480);
+
+  if (text.length <= 140) {
+    const lines = text.split('\n');
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i]) await typeChunk(page, lines[i]);
+      if (i < lines.length - 1) {
+        await insertLineBreak(page);
+        await pause(40, 110);
+      }
+    }
+    return;
+  }
+
+  // Insert bulk text line-by-line, then commit the final characters via key events so Quill
+  // flushes its internal change-detection cycle cleanly before submission.
+  const lastNl = text.lastIndexOf('\n');
+  const lastLine = text.slice(lastNl + 1);
+  const tail = [...lastLine].slice(-Math.min(18, [...lastLine].length)).join('');
+  const head = text.slice(0, text.length - tail.length);
+
+  if (head) {
+    const lines = head.split('\n');
+    const fast = lines.length > 50;
+    for (let i = 0; i < lines.length; i++) {
+      if (lines[i]) await page.keyboard.insertText(lines[i]);
+      if (i < lines.length - 1) {
+        if (fast) await page.keyboard.press('Shift+Enter');
+        else { await insertLineBreak(page); await pause(10, 25); }
+      }
+    }
+    await pause(180, 420);
+  }
+
+  if (tail) {
+    await typeChunk(page, tail);
+  } else {
+    await page.keyboard.type(' ', { delay: between(20, 50) });
+    await pause(50, 120);
+    await pressKey(page, 'Backspace');
+  }
+}
+
 async function startChrome() {
   const connect = () => chromium.connectOverCDP(`http://127.0.0.1:${cfg.CDP_PORT}`);
   try { browser = await connect(); }
   catch {
     const exe = cfg.findBrowser();
     if (!exe) throw new Error('No Chrome/Edge/Chromium found; set NEON_BROWSER to its path');
-    const flags = [`--user-data-dir=${cfg.PROFILE}`, `--remote-debugging-port=${cfg.CDP_PORT}`, '--remote-debugging-address=127.0.0.1',
-      '--no-first-run', '--no-default-browser-check', '--window-size=1600,1000', 'about:blank'];
-    if (!SHOW) flags.unshift('--headless=new');
+    const flags = [
+      `--user-data-dir=${cfg.PROFILE}`,
+      `--remote-debugging-port=${cfg.CDP_PORT}`,
+      '--remote-debugging-address=127.0.0.1',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--window-size=1366,900',
+      'about:blank',
+    ];
+    if (HEADLESS) flags.unshift('--headless=new');
+    // Keep minimized and background tabs rendering and running at full speed.
+    if (MINIMIZED) flags.unshift('--start-minimized', '--disable-background-timer-throttling',
+      '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding');
     chromeProc = spawn(exe, flags, { stdio: 'ignore' });
     for (let i = 0; i < 40 && !browser; i++) { await sleep(500); try { browser = await connect(); } catch {} }
     if (!browser) throw new Error('Browser did not start');
   }
   ctx = browser.contexts()[0];
-  // Headless Chrome advertises "HeadlessChrome" in its user agent; present the normal one instead.
-  userAgent = (await (await browser.newBrowserCDPSession()).send('Browser.getVersion')).userAgent.replace('HeadlessChrome', 'Chrome');
+  // Only override UA + Client Hints when running headless; leave standard Chrome defaults untouched.
+  const bcdp = await browser.newBrowserCDPSession();
+  try {
+    const ver = await bcdp.send('Browser.getVersion');
+    if (/HeadlessChrome/i.test(ver.userAgent || '')) {
+      userAgent = ver.userAgent.replace(/HeadlessChrome/g, 'Chrome');
+      userAgentMetadata = buildClientHints(ver.product || ver.userAgent);
+    } else {
+      userAgent = null;
+      userAgentMetadata = null;
+    }
+  } finally {
+    await bcdp.detach().catch(() => {});
+  }
+  if (MINIMIZED) for (const p of ctx.pages()) await minimize(p);
   browser.on('disconnected', () => { log('browser disconnected'); process.exit(1); });
+}
+
+// Chrome does not reliably honor --start-minimized, so also minimize the window through DevTools.
+async function minimize(page) {
+  const cdp = await ctx.newCDPSession(page);
+  try {
+    const { windowId } = await cdp.send('Browser.getWindowForTarget');
+    await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+  } catch (e) { log('could not minimize the window:', e.message); }
+  finally { await cdp.detach().catch(() => {}); }
 }
 
 const SEL = {
   input: 'div.ql-editor[contenteditable="true"]',
+  send: 'button[aria-label="Send message"], button.send-button',
   mode: '[data-test-id="bard-mode-menu-button"]',
   resp: 'model-response',
   stop: 'button[aria-label^="Stop"]',
@@ -74,27 +262,48 @@ const jobs = createJobs(cfg.RESULTS, { log });
 class BridgeError extends Error { constructor(code, msg) { super(msg); this.code = code; } }
 const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
+async function firstVisible(locator) {
+  const n = await locator.count();
+  for (let i = 0; i < n; i++) if (await locator.nth(i).isVisible().catch(() => false)) return locator.nth(i);
+  return null;
+}
+
 async function ensureModel(page, model) {
-  const mode = page.locator(SEL.mode);
-  try { await mode.first().waitFor({ timeout: 30000 }); } catch { throw new BridgeError('LAYOUT', 'Model picker not found'); }
+  const mode = page.locator(SEL.mode).first();
+  try { await mode.waitFor({ timeout: 30000 }); } catch { throw new BridgeError('LAYOUT', 'Model picker not found'); }
   const label = (await mode.getAttribute('aria-label')) || '';
-  if (new RegExp('currently\\s+' + esc(model) + '\\b', 'i').test(label)) return;
-  await mode.click(); await sleep(800);
+  if (new RegExp('currently\\s+[\\d.\\s]*' + esc(model) + '\\b', 'i').test(label)) return;
+  await clickElement(page, mode);
+  await pause(700, 1200);
   // Picker items look like "4 Neon" / "4 Hydrogen"; tolerate future version numbers.
-  const item = page.getByText(new RegExp('^\\s*[\\d.]*\\s*' + esc(model) + '\\s*$', 'i'));
-  if (!(await item.count())) { await page.keyboard.press('Escape'); throw new BridgeError('NO_MODEL', `"${model}" not in the model picker (current: ${label})`); }
-  await item.first().click(); await sleep(800);
+  const item = await firstVisible(page.getByText(new RegExp('^\\s*[\\d.]*\\s*' + esc(model) + '\\s*$', 'i')));
+  if (!item) { await page.keyboard.press('Escape'); throw new BridgeError('NO_MODEL', `"${model}" not in the model picker (current: ${label})`); }
+  await clickElement(page, item);
+  await pause(850, 1400);
   if (!new RegExp(esc(model), 'i').test((await mode.getAttribute('aria-label')) || '')) {
     await page.keyboard.press('Escape');
     throw new BridgeError('NO_MODEL', `Could not switch to "${model}" (not included in this account's plan?)`);
   }
 }
 
+// ctx.newPage() activates the new tab, which can restore a minimized window; open it in the background instead.
+async function openTab() {
+  if (!MINIMIZED) return ctx.newPage();
+  const cdp = await browser.newBrowserCDPSession();
+  try {
+    const [page] = await Promise.all([ctx.waitForEvent('page'), cdp.send('Target.createTarget', { url: 'about:blank', background: true })]);
+    await minimize(page);
+    return page;
+  } finally { await cdp.detach().catch(() => {}); }
+}
+
 async function newGeminiPage(url) {
-  const page = await ctx.newPage();
-  await page.setViewportSize({ width: 1600, height: 1000 });
-  const cdp = await ctx.newCDPSession(page);
-  await cdp.send('Emulation.setUserAgentOverride', { userAgent });
+  const page = await openTab();
+  if (userAgent) {
+    const cdp = await ctx.newCDPSession(page);
+    try { await cdp.send('Emulation.setUserAgentOverride', { userAgent, userAgentMetadata }); }
+    finally { await cdp.detach().catch(() => {}); }
+  }
   await page.goto(url || cfg.GEMINI_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
   try { await page.locator(SEL.input).first().waitFor({ timeout: 30000 }); }
   catch {
@@ -102,6 +311,9 @@ async function newGeminiPage(url) {
     if (/accounts\.google\.com|signin|ServiceLogin/i.test(at)) throw new BridgeError('SIGNED_OUT', 'Not signed in; run: node neon.js setup');
     throw new BridgeError('LAYOUT', 'Gemini input box not found at ' + at);
   }
+  // Wait for Angular hydration and initial layout to settle before interacting.
+  await pause(1200, 2200);
+  await movePointer(page, spread(420, 880), spread(280, 560)).catch(() => {});
   return page;
 }
 
@@ -109,8 +321,12 @@ async function openSession(name, temp, resumeUrl) {
   const page = await newGeminiPage(resumeUrl);
   const warnings = [];
   if (temp && !resumeUrl) {
-    try { await page.locator(SEL.temp).first().waitFor({ timeout: 8000 }); await page.locator(SEL.temp).first().click(); await sleep(800); }
-    catch { warnings.push('temporary-chat toggle not found; this chat may be saved to history'); }
+    try {
+      const toggle = page.locator(SEL.temp).first();
+      await toggle.waitFor({ timeout: 8000 });
+      await clickElement(page, toggle);
+      await pause(650, 1100);
+    } catch { warnings.push('temporary-chat toggle not found; this chat may be saved to history'); }
   }
   const s = { page, url: page.url(), temp, lastUsed: Date.now(), turns: 0 };
   sessions.set(name, s);
@@ -175,25 +391,20 @@ function domToMarkdown() {
 
 // Attach files. Gemini only creates its hidden file input once the "Upload & tools" menu is opened,
 // so use the menu's "Upload files" item and its file chooser; fall back to an existing input.
-// The inputs exist only while that menu is open, so never rely on one being there beforehand.
-// The page can hold several matching elements, some of them hidden (e.g. two "Upload files" items,
-// the first one invisible), so always act on the first one that is actually visible.
-async function firstVisible(locator) {
-  const n = await locator.count();
-  for (let i = 0; i < n; i++) if (await locator.nth(i).isVisible().catch(() => false)) return locator.nth(i);
-  return null;
-}
-
 async function uploadFiles(page, files) {
   const menu = await firstVisible(page.locator(SEL.uploadMenu));
   if (!menu) {
     if (await page.locator(SEL.file).count()) return page.locator(SEL.file).first().setInputFiles(files, { timeout: 5000 });
     throw new BridgeError('LAYOUT', 'Upload button not found');
   }
-  await menu.click(); await sleep(800);
+  await clickElement(page, menu);
+  await pause(650, 1100);
   const item = await firstVisible(page.locator(SEL.uploadItem));
   if (item) {
-    const [chooser] = await Promise.all([page.waitForEvent('filechooser', { timeout: 10000 }).catch(() => null), item.click({ timeout: 10000 })]);
+    const [chooser] = await Promise.all([
+      page.waitForEvent('filechooser', { timeout: 12000 }).catch(() => null),
+      clickElement(page, item, { timeout: 10000 }),
+    ]);
     if (chooser) return chooser.setFiles(files);
   }
   try {
@@ -203,13 +414,11 @@ async function uploadFiles(page, files) {
 }
 
 // ---------- generated images and videos ----------
-// Runs in the page: what the latest reply has generated so far.
 function countMedia() {
   const r = [...document.querySelectorAll('model-response')].pop();
   if (!r) return { images: 0, videos: 0, pending: 0 };
   const imgs = [...r.querySelectorAll('generated-image img, single-image img')].filter(i => i.complete && i.naturalWidth > 64);
   const vids = [...r.querySelectorAll('video')].filter(v => v.currentSrc || v.src || v.querySelector('source[src]'));
-  // Placeholders shown while an image or video is still being made.
   const pending = r.querySelectorAll('generated-image:not(:has(img)), [class*="loading" i] video, generated-video:not(:has(video)), [aria-label*="generating" i]').length;
   return { images: new Set(imgs.map(i => i.closest('generated-image, single-image') || i)).size, videos: vids.length, pending };
 }
@@ -222,7 +431,6 @@ function uniquePath(dir, name) {
   return f;
 }
 
-// Click a download button and wait for the browser to save the file into dir.
 async function viaDownloadButton(page, button, dir, timeoutMs = 120000) {
   const cdp = await browser.newBrowserCDPSession();
   try {
@@ -245,7 +453,6 @@ async function viaDownloadButton(page, button, dir, timeoutMs = 120000) {
   }
 }
 
-// Fallback: read the media straight out of the page (display size for images).
 async function viaPage(page, handle, dir, label) {
   const r = await handle.evaluate(async el => {
     const toB64 = buf => { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000)); return btoa(s); };
@@ -265,7 +472,7 @@ async function viaPage(page, handle, dir, label) {
 
 async function saveMedia(page, dir, warnings) {
   fs.mkdirSync(dir, { recursive: true });
-  await page.bringToFront();
+  await ensureVisible(page);
   const reply = (await page.locator('model-response').all()).pop();
   const out = [];
   const items = [
@@ -315,7 +522,7 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
     const chatUrl = /\/app\/[0-9a-f]+/.test(page.url()) ? page.url() : null; // null = a new chat
     let before, abBefore;
     const send = () => withUi(async () => {
-      await page.bringToFront(); // background tabs don't render, which stalls input
+      await ensureVisible(page);
       await ensureModel(page, model);
       if (attach.length) {
         const chips0 = await page.locator(SEL.chip).count();
@@ -324,18 +531,24 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
         while ((await page.locator(SEL.chip).count()) < chips0 + attach.length) {
           if (Date.now() > until) throw new BridgeError('UPLOAD', 'Attachments did not appear'); await sleep(500);
         }
-        await sleep(1500);
+        await pause(1200, 1900);
       }
       before = await page.locator(SEL.resp).count();
       abBefore = await page.getByText(SEL.abPick).count();
       const input = page.locator(SEL.input).first();
-      await input.click();
-      await input.fill(prompt);
-      await sleep(300);
+      await enterPrompt(page, input, prompt);
+      await pause(350, 800);
       const until = Date.now() + 120000; // Enter is ignored while uploads finish; retry until the box clears
       while (true) {
-        await page.keyboard.press('Enter'); await sleep(1200);
+        await pressKey(page, 'Enter');
+        await pause(1100, 1700);
         if (!((await input.innerText().catch(() => '')) || '').trim()) break;
+        const sendBtn = await firstVisible(page.locator(SEL.send));
+        if (sendBtn && !(await sendBtn.isDisabled().catch(() => true))) {
+          await clickElement(page, sendBtn);
+          await pause(1000, 1500);
+          if (!((await input.innerText().catch(() => '')) || '').trim()) break;
+        }
         if (Date.now() > until) throw new BridgeError('SEND', 'Prompt could not be sent');
       }
     });
@@ -344,12 +557,10 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
     const deadline = Date.now() + timeoutSec * 1000;
     let sentAt = Date.now(), resent = false;
     while (true) {
-      if ((await page.locator(SEL.resp).count()) > before) { // the resent copy (or the only one) answered
+      if ((await page.locator(SEL.resp).count()) > before) {
         if (spare) { await spare.page.close().catch(() => {}); spare = null; }
         break;
       }
-      // After a resend, the original request is still being watched: Gemini is sometimes just slow,
-      // not stuck, and whichever page starts answering first wins.
       if (spare && (await spare.page.locator(SEL.resp).count().catch(() => 0)) > spare.before) {
         log('stall: the original request answered after all');
         const extra = page;
@@ -359,8 +570,6 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
         break;
       }
       if (Date.now() > deadline) throw new BridgeError('TIMEOUT', resent ? 'No reply started, even after resending once' : 'No reply started');
-      // Gemini sometimes accepts a prompt and never answers it. Replies normally start within seconds,
-      // so after stallSec also send it again on a fresh page (the same chat, or a new chat if it was new).
       if (!resent && stallSec > 0 && Date.now() - sentAt > stallSec * 1000) {
         resent = true;
         log('stall: no reply after', stallSec, 's; resending in', chatUrl ? 'the same chat' : 'a new chat', 'while still watching the original');
@@ -372,12 +581,12 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
         continue;
       }
       const ab = page.getByText(SEL.abPick);
-      if ((await ab.count()) > abBefore) { // A/B "Choice A / Choice B": let both drafts finish, then pick A
+      if ((await ab.count()) > abBefore) {
         let prev = -1, stable = Date.now();
         while (Date.now() - stable < 3000 && Date.now() < deadline) { await sleep(800); const n = await page.evaluate(() => document.body.innerText.length); if (n !== prev) { prev = n; stable = Date.now(); } }
-        await withUi(async () => { await page.bringToFront(); await ab.first().click(); });
+        await withUi(async () => { await ensureVisible(page); await clickElement(page, ab.first()); });
         warnings.push('Gemini showed an A/B comparison; picked Choice A');
-        await sleep(1500);
+        await pause(1100, 1700);
       }
       await sleep(500);
     }
@@ -387,10 +596,8 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
       await sleep(1000);
       const txt = await page.evaluate(() => { const m = [...document.querySelectorAll('model-response message-content')].pop(); return m ? m.innerText : ''; });
       media = await page.evaluate(countMedia);
-      // Two independent "still generating" signals: the Stop button, and aria-busy on the reply.
       const busy = (await page.locator(SEL.stop).count()) + media.pending +
         (await page.evaluate(() => { const m = [...document.querySelectorAll('model-response message-content')].pop(); return m && m.querySelector('[aria-busy="true"]') ? 1 : 0; }));
-      // An image or video reply can have no text at all, so generated media also counts as content.
       const sig = txt + `|${media.images}|${media.videos}`;
       if (sig !== last) { last = sig; stableSince = Date.now(); }
       else if ((txt || media.images || media.videos) && !busy && Date.now() - stableSince > 2000) break;
@@ -407,7 +614,7 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
     return { ok: true, answer: text, media: files, session: session || null, url: s.temp ? null : s.url, model, warnings, partial, ms: Date.now() - t0 };
   } finally {
     s.busy = false;
-    if (spare) await spare.page.close().catch(() => {}); // the resent request won (or both failed)
+    if (spare) await spare.page.close().catch(() => {});
     if (!session) { sessions.delete(name); await page.close().catch(() => {}); }
   }
 }
@@ -415,7 +622,7 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
 async function check({ model = cfg.DEFAULT_MODEL }) {
   const name = '_check_' + Date.now();
   const { s } = await getSession(name, false);
-  try { await withUi(async () => { await s.page.bringToFront(); await ensureModel(s.page, model); }); return { ok: true, model }; }
+  try { await withUi(async () => { await ensureVisible(s.page); await ensureModel(s.page, model); }); return { ok: true, model }; }
   finally { sessions.delete(name); await s.page.close().catch(() => {}); }
 }
 
@@ -455,8 +662,6 @@ const send = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'applic
       if (req.method === 'GET' && req.url === '/results') return send(res, 200, jobs.list());
       const body = req.method === 'POST' ? await readBody(req) : {};
       if (req.url === '/ask') {
-        // The answer is also kept on disk under requestId, so it can be collected later
-        // even if the client that asked (e.g. a background shell) is killed meanwhile.
         const id = body.requestId;
         if (id) jobs.start(id, body);
         let r;
@@ -469,7 +674,6 @@ const send = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'applic
       if (req.url === '/check') return send(res, 200, await check(body));
       if (req.url === '/end') { await endSession(body.session); return send(res, 200, { ok: true }); }
       if (req.url === '/shutdown') {
-        // Other Claude sessions may share this daemon; don't kill their requests unless forced.
         const chk = shutdownCheck(sessions.values(), body.force);
         if (!chk.ok) return send(res, 409, chk);
         send(res, 200, { ok: true }); return setTimeout(shutdown, 100);

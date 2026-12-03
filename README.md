@@ -9,12 +9,12 @@ Claude gets a `gemini-neon` skill. It can ask Neon for second opinions, hold mul
 ## How it works
 
 ```
-Claude Code ──skill──▶ neon.js (CLI) ──HTTP, localhost only──▶ daemon ──CDP──▶ hidden Chrome
+Claude Code ──skill──▶ neon.js (CLI) ──HTTP, localhost only──▶ daemon ──CDP──▶ minimized Chrome
                                                                                  └─ dedicated profile, signed in to
                                                                                     your Google account → gemini.google.com
 ```
 
-- A small daemon keeps a **headless Chrome** running with a **dedicated profile** that only this tool uses. It doesn't touch your normal browser or its cookies.
+- A small daemon keeps a **minimized Chrome window** running with a **dedicated profile** that only this tool uses. It doesn't touch your normal browser or its cookies. The window may flash briefly when the daemon starts. Linux machines without a display run headless; set `NEON_HEADLESS=1` (or `"headless": true` in `config.json`) to force it elsewhere, though Gemini has answered headless requests with an error in testing.
 - For each request it selects the model in Gemini's picker (Neon by default), types the prompt, waits for the full reply, and converts it back to **markdown**.
 - The daemon starts on demand and stops after 45 minutes idle.
 

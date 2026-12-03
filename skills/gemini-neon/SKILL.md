@@ -1,11 +1,11 @@
 ---
 name: gemini-neon
-description: Use Google's Gemini (Gemini 4 Neon by default, through the user's own Gemini subscription in a hidden browser) as a second assistant — second opinions, alternate perspectives, cross-checking plans/diffs/answers, independent code review or investigation of a folder (agent mode), multi-turn discussions. Use when the user says "ask Gemini", "ask Neon", "what does Gemini/Neon think", "get a second opinion", and proactively on hard design decisions, tricky bugs, or reviews where an independent model adds value.
+description: Use Google's Gemini (Gemini 4 Neon by default, through the user's own Gemini subscription in a minimized browser) as a second assistant — second opinions, alternate perspectives, cross-checking plans/diffs/answers, independent code review or investigation of a folder (agent mode), multi-turn discussions. Use when the user says "ask Gemini", "ask Neon", "what does Gemini/Neon think", "get a second opinion", and proactively on hard design decisions, tricky bugs, or reviews where an independent model adds value.
 ---
 
 # Gemini Neon (via neon-bridge)
 
-`${CLAUDE_PLUGIN_ROOT}/bridge/neon.js` drives the Gemini web app (gemini.google.com) in a hidden browser. It uses a dedicated profile that's signed in to the user's Google account, so it runs on their Gemini subscription with no API key. A background daemon starts on the first call and stops itself after 45 minutes idle.
+`${CLAUDE_PLUGIN_ROOT}/bridge/neon.js` drives the Gemini web app (gemini.google.com) in a minimized browser window. It uses a dedicated profile that's signed in to the user's Google account, so it runs on their Gemini subscription with no API key. A background daemon starts on the first call and stops itself after 45 minutes idle.
 
 Speed: ~25s for the first call (the browser starting), ~10–30s for later turns, plus the model's own thinking time.
 
