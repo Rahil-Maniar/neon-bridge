@@ -32,7 +32,8 @@
 //     --stall SEC          if Gemini hasn't started replying after SEC, also send it once more on a fresh
 //                          page and use whichever answers first (default 90; 0 = off)
 //     --json               print the raw JSON result
-//   node neon.js result ID [--timeout SEC]   collect (or keep waiting for) an earlier request's answer
+//   node neon.js result ID [--timeout SEC]   collect (or keep waiting for) an earlier request's answer,
+//                                            including one still being written when the request timed out
 //   node neon.js results                     recent requests and their status
 //   node neon.js sessions | end NAME | status | stop [--force]
 //
@@ -267,8 +268,18 @@ function printResult(r, o) {
     const list = media.length ? '\n\n**Generated files:**\n' + media.map(m => `- ${m.type}: ${m.file}`).join('\n') : '';
     process.stdout.write((r.answer || '').trim() + list + '\n');
   }
+  if (r.ok && r.partial && r.late && r.late.request) err(`Neon was still answering when time ran out; collect the full answer later with: neon.js result ${r.late.request}`);
   if (!r.ok) return EXIT[r.code] || 1;
   return r.partial ? 4 : 0;
+}
+
+// A finished request whose reply was still being written when it timed out: reopen that Gemini
+// chat and wait for the rest.
+async function collectLate(j, o) {
+  if (!(j.result && j.result.ok && j.result.partial && j.result.late)) return printResult(j.result, o);
+  await ensureDaemon();
+  err('the request had timed out with Neon still answering; reading the rest from its Gemini chat...');
+  return printResult(await call('POST', '/collect', { id: j.id, timeoutSec: o.timeout || 600, mediaDir: o.out }), o);
 }
 
 // Collect the answer to an earlier request, waiting while it is still running.
@@ -279,7 +290,7 @@ async function result(o) {
     // Finished results are files, so they can be read without the daemon.
     const f = path.join(cfg.RESULTS, id + '.json');
     const j = fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, 'utf8')) : null;
-    if (j && j.status === 'done') return printResult(j.result, o);
+    if (j && j.status === 'done') return collectLate(j, o);
     err(j ? 'that request was interrupted before Neon answered (the bridge stopped); ask again' : `no request "${id}" found`);
     return 1;
   }
@@ -287,7 +298,7 @@ async function result(o) {
   let shown = false;
   while (true) {
     const j = await call('GET', '/result?id=' + encodeURIComponent(id));
-    if (j.status === 'done') return printResult(j.result, o);
+    if (j.status === 'done') return collectLate(j, o);
     if (j.status === 'lost') { err('that request was interrupted before Neon answered (the bridge restarted); ask again'); return 1; }
     if (j.status !== 'running') { err(`no request "${id}" found`); return 1; }
     if (Date.now() > until) { err(`still running after ${o.timeout || 600}s; run "result ${id}" again later`); return 4; }
