@@ -13,7 +13,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'neon-cli-'));
 let home, port, server;
 
 // The fake daemon: records every request and answers with the handlers a test sets.
-const fake = { calls: [], ask: null, sessions: [], result: null, results: [], shutdown: null };
+const fake = { calls: [], ask: null, sessions: [], result: null, results: [], shutdown: null, collect: null };
 function reset() {
   fake.calls = [];
   fake.ask = body => ({ ok: true, answer: 'pong', model: 'Neon', ms: 1000, session: body.session || null, url: body.session ? 'https://gemini.google.com/app/abc123' : null, warnings: [] });
@@ -21,6 +21,7 @@ function reset() {
   fake.result = () => ({ status: 'unknown' });
   fake.results = [];
   fake.shutdown = () => ({ ok: true });
+  fake.collect = () => ({ ok: false, code: 'UNKNOWN', error: 'nothing to collect' });
 }
 
 before(async () => {
@@ -47,6 +48,7 @@ before(async () => {
       }
       if (req.url === '/shutdown') { const r = fake.shutdown(body); return send(r.ok ? 200 : 409, r); }
       if (req.url === '/end') return send(200, { ok: true });
+      if (req.url === '/collect') { const r = fake.collect(body); return send(r.ok ? 200 : 500, r); }
       send(404, { ok: false });
     });
   });
@@ -160,6 +162,33 @@ test('result reads a finished answer from disk when the daemon is down', async (
   const r = await run(['result', 'old-1'], { daemon: false });
   assert.strictEqual(r.code, 0, r.stderr);
   assert.strictEqual(r.stdout.trim(), 'from disk');
+});
+
+const lateResult = { ok: true, answer: '', model: 'Neon', ms: 600000, partial: true, warnings: ['timed out; answer may be partial'],
+  late: { url: 'https://gemini.google.com/app/abc123', index: 0, request: 'slow-1' } };
+
+test('a timed-out ask says how to collect the rest of the answer', async () => {
+  fake.ask = () => lateResult;
+  const r = await run(['ask', 'hi']);
+  assert.strictEqual(r.code, 4);
+  assert.match(r.stderr, /still answering .* neon\.js result slow-1/);
+});
+
+test('result collects an answer that was still being written when its request timed out', async () => {
+  fake.result = id => ({ id, status: 'done', result: lateResult });
+  fake.collect = body => ({ ...lateResult, answer: 'the full answer', partial: false, late: undefined, warnings: ['collected after the original request timed out'], seen: body });
+  const r = await run(['result', 'slow-1', '--timeout', '60']);
+  assert.strictEqual(r.code, 0, r.stderr);
+  assert.strictEqual(r.stdout.trim(), 'the full answer');
+  assert.deepStrictEqual(fake.calls.find(c => c.url === '/collect').body, { id: 'slow-1', timeoutSec: 60 });
+});
+
+test('a timed-out answer with nothing to collect is printed as it is', async () => {
+  fake.result = id => ({ id, status: 'done', result: { ...lateResult, answer: 'part of it', late: undefined } });
+  const r = await run(['result', 'slow-2']);
+  assert.strictEqual(r.code, 4);
+  assert.strictEqual(r.stdout.trim(), 'part of it');
+  assert.ok(!fake.calls.some(c => c.url === '/collect'));
 });
 
 test('stop refuses while requests run, and --force asks for a forced stop', async () => {

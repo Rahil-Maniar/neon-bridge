@@ -334,8 +334,11 @@ async function openSession(name, temp, resumeUrl) {
 }
 
 // Runs in the page: convert the latest rendered reply back to markdown.
-function domToMarkdown() {
-  const root = [...document.querySelectorAll('model-response message-content')].pop();
+// index: which reply to read (0-based); default the latest.
+function domToMarkdown(index) {
+  const replies = [...document.querySelectorAll('model-response')];
+  const reply = index == null ? replies.pop() : replies[index];
+  const root = reply && [...reply.querySelectorAll('message-content')].pop();
   if (!root) return '';
   const SKIP = new Set(['BUTTON', 'MAT-ICON', 'GEM-ICON', 'GEM-ICON-BUTTON', 'SOURCE-FOOTNOTE', 'SOURCES-CAROUSEL-INLINE', 'SOURCE-INLINE-CHIP', 'SUP', 'STYLE', 'SCRIPT']);
   const skipEl = el => SKIP.has(el.tagName) || el.hasAttribute('hide-from-message-actions') || el.classList.contains('code-block-decoration') || el.classList.contains('table-footer');
@@ -414,8 +417,9 @@ async function uploadFiles(page, files) {
 }
 
 // ---------- generated images and videos ----------
-function countMedia() {
-  const r = [...document.querySelectorAll('model-response')].pop();
+function countMedia(index) {
+  const all = [...document.querySelectorAll('model-response')];
+  const r = index == null ? all.pop() : all[index];
   if (!r) return { images: 0, videos: 0, pending: 0 };
   const imgs = [...r.querySelectorAll('generated-image img, single-image img')].filter(i => i.complete && i.naturalWidth > 64);
   const vids = [...r.querySelectorAll('video')].filter(v => v.currentSrc || v.src || v.querySelector('source[src]'));
@@ -431,19 +435,28 @@ function uniquePath(dir, name) {
   return f;
 }
 
-async function viaDownloadButton(page, button, dir, timeoutMs = 120000) {
+// Right after an image is made, Gemini can ignore the first click or take a while to prepare the
+// full-size file, so click again if nothing starts, and wait longer once a download is under way.
+async function viaDownloadButton(page, button, dir, { startMs = 40000, finishMs = 240000, clicks = 3 } = {}) {
   const cdp = await browser.newBrowserCDPSession();
   try {
     await cdp.send('Browser.setDownloadBehavior', { behavior: 'allowAndName', downloadPath: dir, eventsEnabled: true });
-    let name = null, guid = null;
-    const result = new Promise(res => {
-      const timer = setTimeout(() => res(null), timeoutMs);
-      cdp.on('Browser.downloadWillBegin', e => { if (!guid) { guid = e.guid; name = e.suggestedFilename; } });
-      cdp.on('Browser.downloadProgress', e => { if (e.guid === guid && e.state !== 'inProgress') { clearTimeout(timer); res(e.state === 'completed' ? e : null); } });
-    });
-    await button.click({ force: true });
-    const done = await result;
-    if (!done) return null;
+    let name = null, guid = null, onBegin = () => {}, onEnd = () => {};
+    const started = new Promise(res => { onBegin = res; });
+    const finished = new Promise(res => { onEnd = res; });
+    cdp.on('Browser.downloadWillBegin', e => { if (!guid) { guid = e.guid; name = e.suggestedFilename; onBegin(true); } });
+    cdp.on('Browser.downloadProgress', e => { if (e.guid === guid && e.state !== 'inProgress') onEnd(e.state); });
+    const within = (p, ms) => Promise.race([p, sleep(ms).then(() => null)]);
+    let began = false;
+    for (let i = 1; i <= clicks && !began; i++) {
+      await button.hover({ timeout: 5000 }).catch(() => {});
+      await button.click({ force: true });
+      began = !!(await within(started, startMs));
+      if (!began) log(`media download: nothing started ${startMs / 1000}s after click ${i}`);
+    }
+    if (!began) return null;
+    const state = await within(finished, finishMs);
+    if (state !== 'completed') { log('media download did not complete:', state || 'timed out'); return null; }
     const tmp = path.join(dir, guid), f = uniquePath(dir, (name || guid).replace(/[\\/:*?"<>|]/g, '_'));
     fs.renameSync(tmp, f);
     return f;
@@ -470,10 +483,11 @@ async function viaPage(page, handle, dir, label) {
   return f;
 }
 
-async function saveMedia(page, dir, warnings) {
+async function saveMedia(page, dir, warnings, index) {
   fs.mkdirSync(dir, { recursive: true });
   await ensureVisible(page);
-  const reply = (await page.locator('model-response').all()).pop();
+  const all = await page.locator('model-response').all();
+  const reply = index == null ? all.pop() : all[index];
   const out = [];
   const items = [
     ...(await reply.locator('generated-image, single-image:not(generated-image single-image)').all()).map(c => ({ kind: 'image', c, el: c.locator('img').first() })),
@@ -510,7 +524,13 @@ async function getSession(name, temp) {
   return { s, warnings };
 }
 
-async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEFAULT_MODEL, timeoutSec = 600, mediaDir, stallSec = cfg.STALL_SEC }) {
+// Replies still being written when their request timed out, watched in the tab that sent them
+// (a reopened chat doesn't update while Gemini is still answering): request id -> promise of the
+// finished result, or null if it never finished.
+const lateWatch = new Map();
+const LATE_WATCH_MS = 30 * 60e3;
+
+async function ask({ requestId, session, prompt, attach = [], temp = false, model = cfg.DEFAULT_MODEL, timeoutSec = 600, mediaDir, stallSec = cfg.STALL_SEC }) {
   const t0 = Date.now();
   const name = session || ('_once_' + t0 + Math.random().toString(36).slice(2, 6));
   const { s, warnings } = await getSession(name, temp);
@@ -518,6 +538,7 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
   s.busy = true;
   let page = s.page;
   let spare = null; // the original page, still watched after a stall resend
+  let keep = false; // a timed-out reply is still being watched in this page
   try {
     const chatUrl = /\/app\/[0-9a-f]+/.test(page.url()) ? page.url() : null; // null = a new chat
     let before, abBefore;
@@ -590,33 +611,103 @@ async function ask({ session, prompt, attach = [], temp = false, model = cfg.DEF
       }
       await sleep(500);
     }
-    let last = '', stableSince = Date.now(), partial = false, media = { images: 0, videos: 0, pending: 0 };
-    while (true) {
-      if (Date.now() > deadline) { partial = true; warnings.push('timed out; answer may be partial'); break; }
-      await sleep(1000);
-      const txt = await page.evaluate(() => { const m = [...document.querySelectorAll('model-response message-content')].pop(); return m ? m.innerText : ''; });
-      media = await page.evaluate(countMedia);
-      const busy = (await page.locator(SEL.stop).count()) + media.pending +
-        (await page.evaluate(() => { const m = [...document.querySelectorAll('model-response message-content')].pop(); return m && m.querySelector('[aria-busy="true"]') ? 1 : 0; }));
-      const sig = txt + `|${media.images}|${media.videos}`;
-      if (sig !== last) { last = sig; stableSince = Date.now(); }
-      else if ((txt || media.images || media.videos) && !busy && Date.now() - stableSince > 2000) break;
-    }
-    const md = await page.evaluate(domToMarkdown);
-    let files = [];
-    if (media.images || media.videos) {
-      const dir = mediaDir || path.join(cfg.TMP, `media-${Date.now()}`);
-      files = await withUi(() => saveMedia(page, dir, warnings));
-    }
+    const reply = await waitForReply(page, before, deadline, mediaDir, warnings);
     s.turns++; s.lastUsed = Date.now(); s.url = page.url();
     if (session) saveStore();
-    const text = md || last.replace(/\|\d+\|\d+$/, '');
-    return { ok: true, answer: text, media: files, session: session || null, url: s.temp ? null : s.url, model, warnings, partial, ms: Date.now() - t0 };
+    // A reply still being written when time ran out keeps going in Gemini; note where it is, so
+    // "result ID" can collect it later (see collect()).
+    const late = reply.partial && !s.temp && /\/app\/[0-9a-f]+/.test(s.url) ? { url: s.url, index: before } : undefined;
+    const result = { ok: true, answer: reply.text, media: reply.files, session: session || null, url: s.temp ? null : s.url, model, warnings, partial: reply.partial, late, ms: Date.now() - t0 };
+    if (late && requestId) {
+      // Keep the tab, and the session busy, until the reply finishes; then store the full answer.
+      keep = true;
+      const idx = before;
+      const watch = (async () => {
+        try {
+          const w = warnings.filter(x => !/^timed out/.test(x));
+          const more = await waitForReply(page, idx, Date.now() + LATE_WATCH_MS, mediaDir, w);
+          if (more.partial) { log('late reply', requestId, 'still unfinished after', LATE_WATCH_MS / 60e3, 'min'); return null; }
+          w.push('collected after the original request timed out');
+          const done = { ...result, answer: more.text || result.answer, media: [...result.media, ...more.files], warnings: w, partial: false, late: undefined, ms: Date.now() - t0 };
+          jobs.finish(requestId, done);
+          return done;
+        } catch (e) { log('late reply', requestId, 'failed:', e.message); return null; }
+        finally {
+          s.busy = false;
+          if (!session) { sessions.delete(name); await page.close().catch(() => {}); }
+          setTimeout(() => lateWatch.delete(requestId), 60e3);
+        }
+      })();
+      lateWatch.set(requestId, watch);
+    }
+    return result;
   } finally {
-    s.busy = false;
     if (spare) await spare.page.close().catch(() => {});
-    if (!session) { sessions.delete(name); await page.close().catch(() => {}); }
+    if (!keep) {
+      s.busy = false;
+      if (!session) { sessions.delete(name); await page.close().catch(() => {}); }
+    }
   }
+}
+
+// Wait until reply number index (0-based) has finished: its text and media stop changing and
+// nothing says it is still generating. Then read it, saving any generated images or videos.
+async function waitForReply(page, index, deadline, mediaDir, warnings) {
+  let last = '', stableSince = Date.now(), partial = false, media = { images: 0, videos: 0, pending: 0 };
+  while (true) {
+    if (Date.now() > deadline) { partial = true; warnings.push('timed out; answer may be partial'); break; }
+    await sleep(1000);
+    const st = await page.evaluate(i => {
+      const r = document.querySelectorAll('model-response')[i];
+      const m = r && [...r.querySelectorAll('message-content')].pop();
+      return { txt: m ? m.innerText : '', busy: m && m.querySelector('[aria-busy="true"]') ? 1 : 0 };
+    }, index);
+    media = await page.evaluate(countMedia, index);
+    const busy = (await page.locator(SEL.stop).count()) + media.pending + st.busy;
+    const sig = st.txt + `|${media.images}|${media.videos}`;
+    if (sig !== last) { last = sig; stableSince = Date.now(); }
+    else if ((st.txt || media.images || media.videos) && !busy && Date.now() - stableSince > 2000) break;
+  }
+  const md = await page.evaluate(domToMarkdown, index);
+  let files = [];
+  if (media.images || media.videos) {
+    const dir = mediaDir || path.join(cfg.TMP, `media-${Date.now()}`);
+    files = await withUi(() => saveMedia(page, dir, warnings, index));
+  }
+  return { text: md || last.replace(/\|\d+\|\d+$/, ''), files, partial };
+}
+
+// Collect a reply that was still being written when its request timed out: reopen that chat
+// and wait for the same reply to finish. The finished answer replaces the stored partial one.
+async function collect({ id, timeoutSec = 600, mediaDir }) {
+  const job = jobs.get(id);
+  const r = job.result;
+  if (!r || !r.partial || !r.late) return r || { ok: false, code: 'UNKNOWN', error: `no request "${id}" to collect` };
+  const deadline = Date.now() + timeoutSec * 1000;
+  const watch = lateWatch.get(job.id);
+  if (watch) {
+    const done = await Promise.race([watch, sleep(timeoutSec * 1000).then(() => undefined)]);
+    if (done) return done;
+    if (done === undefined) return { ...r, ok: false, code: 'TIMEOUT', error: `Neon is still answering; run "result ${job.id}" again later` };
+    // null: the watcher gave up; look in the chat itself
+  }
+  const page = await withUi(() => newGeminiPage(r.late.url));
+  try {
+    let shownAt = Date.now();
+    while ((await page.locator(SEL.resp).count()) <= r.late.index) {
+      if (Date.now() > deadline) return { ...r, ok: false, code: 'TIMEOUT', error: `the reply has not appeared in its Gemini chat yet; run "result ${job.id}" again later` };
+      // A reopened chat doesn't show a reply that is still being written; reload until it does.
+      if (Date.now() - shownAt > 20000) { await page.reload({ waitUntil: 'domcontentloaded' }).catch(() => {}); shownAt = Date.now(); }
+      await sleep(1000);
+    }
+    const warnings = (r.warnings || []).filter(w => !/^timed out/.test(w));
+    const reply = await waitForReply(page, r.late.index, deadline, mediaDir, warnings);
+    if (!reply.partial) warnings.push('collected after the original request timed out');
+    const done = { ...r, answer: reply.text || r.answer, media: [...(r.media || []), ...reply.files], warnings, partial: reply.partial,
+      late: reply.partial ? r.late : undefined, ms: Date.now() - job.startedAt };
+    if (!reply.partial) jobs.finish(job.id, done);
+    return done;
+  } finally { await page.close().catch(() => {}); }
 }
 
 async function check({ model = cfg.DEFAULT_MODEL }) {
@@ -667,10 +758,12 @@ const send = (res, code, obj) => { res.writeHead(code, { 'Content-Type': 'applic
         let r;
         try { r = await ask(body); }
         catch (e) { log('error', e.code || '', e.message); r = { ok: false, code: e.code || 'ERROR', error: e.message }; }
+        if (id && r.late) r.late.request = id;
         if (id) jobs.finish(id, r);
         lastActivity = Date.now();
         return send(res, r.ok ? 200 : 500, r);
       }
+      if (req.url === '/collect') { const r = await collect(body); return send(res, r.ok ? 200 : 500, r); }
       if (req.url === '/check') return send(res, 200, await check(body));
       if (req.url === '/end') { await endSession(body.session); return send(res, 200, { ok: true }); }
       if (req.url === '/shutdown') {
