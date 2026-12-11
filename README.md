@@ -4,6 +4,8 @@ Use **Gemini 4 Neon** as a second assistant inside [Claude Code](https://code.cl
 
 Claude gets a `gemini-neon` skill. It can ask Neon for second opinions, hold multi-turn discussions, send attachments, or let Neon investigate a folder on its own in a read-only **agent mode**.
 
+It also gets a `gemini-image` skill: ask Claude for an image, pick one of the prompt options it drafts, and Gemini makes the image, which is saved to a folder you choose. Ask for changes and Gemini edits the same image.
+
 > **Unofficial.** This project is not affiliated with, endorsed by, or supported by Google or Anthropic. It automates the Gemini **web app** in a browser on your machine, which may conflict with Google's Terms of Service. Google can change or block this at any time, and automated use could put your account at risk. Use it at your own risk, for personal, low-volume use.
 
 ## How it works
