@@ -68,6 +68,28 @@ node bridge/neon.js setup
 
 **Setup** installs `playwright-core` if it's needed (it does not download a browser) and opens Chrome with the dedicated profile. You sign in, check that Gemini loads, and close the window. Setup then verifies that the model is selectable.
 
+## Codex integration
+
+Run `node codex/install.js` from this checkout to install or refresh the `$consult-models` skill under `CODEX_HOME/skills` (default `~/.codex/skills`). Open a new Codex chat and try "Ask Claude and Neon to compare two approaches to caching." Codex can also ask either one individually.
+
+```sh
+node bridge/consult.js both "When should I use a queue?"
+node bridge/consult.js claude "Review this idea..."
+node bridge/consult.js neon "Explain this tradeoff..."
+```
+
+Each call starts fresh. The command accepts UTF-8 stdin when the prompt argument is omitted. Both providers receive the same prompt independently through your accounts. No conversation transcript or project files are attached automatically. Normal account usage limits and Gemini history apply. A failed or incomplete reply sets a nonzero exit code while preserving the other answer.
+
+Neon uses the existing browser setup. Claude requires a signed-in Claude Code CLI with `--safe-mode` support. Run `claude auth login` if needed. The bridge checks `CLAUDE_BIN`, then `~/.local/bin`, then PATH. Claude runs with tools disabled.
+
+### Consensus mode in Codex
+
+Try **"Consensus mode with Claude and Neon. How should we handle retries?"** This applies to the current question only. "Ask both" still requests one independent answer from each provider.
+
+Codex proposes a decision, gathers critiques, and shares a summary of each position with both reviewers. Claude and Neon then vote on the same revised wording. Codex evaluates their reasons and decides whether to endorse it too. If needed, Codex runs one more round. Expect two or three requests per provider for a completed discussion. A missing reply, a split vote or unresolved objections means there is no consensus.
+
+Each round uses fresh calls through the existing accounts. The discussion shares the question, Codex proposal and relevant summaries across providers. Normal provider history and bridge logs still apply. The active Codex chat coordinates the rounds using `scripts/discuss.js`. It keeps no additional transcript on disk.
+
 ## Usage
 
 In Claude Code, just ask:

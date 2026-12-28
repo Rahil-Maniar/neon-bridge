@@ -1,0 +1,4 @@
+interface:
+  display_name: "Consult Claude and Neon"
+  short_description: "Ask Claude Code, Gemini Neon, or both for advice"
+  default_prompt: "Use $consult-models to ask Claude and Neon for independent opinions on my plan."
