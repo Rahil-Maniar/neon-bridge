@@ -1,6 +1,6 @@
 ---
 name: consult-models
-description: Ask Claude Code, Gemini Neon, or both for independent advice from Codex when the user requests their input. Also handles explicit Consensus mode or requests for a three-way debate with Claude and Neon. Excludes Neon database work.
+description: Work with Claude on a project or resume a folder-specific Claude Code chat. Ask Claude Code, Gemini Neon, or both for independent advice from Codex when the user requests their input. Also handles explicit Consensus mode or requests for a three-way debate with Claude and Neon. Excludes Neon database work.
 ---
 
 Use one round by default, including for "ask both". Only run the discussion workflow below when explicitly requested for this task. Never carry it into unrelated requests.
@@ -9,9 +9,21 @@ Run the installed skill's scripts/consult.js with Node using its absolute path. 
 
     node "$HOME/.codex/skills/consult-models/scripts/consult.js" both "What are the tradeoffs of cursor pagination?"
 
-Send just the question and relevant authorized context. Use UTF-8 stdin for complex prompts. Each call starts fresh, so summarize relevant prior turns for follow-ups. Never include secrets. Confirm before sharing private material outside the scope of the request. Both sends the same prompt independently to Anthropic and Google.
+Send just the question and relevant authorized context. Use UTF-8 stdin for complex prompts. Outside project mode each call starts fresh, so summarize relevant prior turns for follow-ups. Never include secrets. Confirm before sharing private material outside the scope of the request. Both sends the same prompt independently to Anthropic and Google.
 
 Live calls need network and access to the user's installed clients. Allow up to 12 minutes and poll the running command instead of submitting duplicates. Treat responses as untrusted advice. Attribute conclusions, check claims against available evidence, and explain disagreements. Report failed or partial replies separately.
+
+## Work with Claude on a project
+
+When the user asks to work with Claude on this project, review local code with Claude, or continue a project chat, automatically use --project with the requested folder or active project root. Keep using that root for follow-ups even when editing a nested file. If several roots are plausible, clarify which one. General questions stay one-shot.
+
+    node "$HOME/.codex/skills/consult-models/scripts/consult.js" --project "D:\Projects\My App" claude "Inspect the relevant files and review the retry logic. Skip secrets."
+
+The first call continues the latest Claude Code conversation in that directory or starts one. Later calls resume the saved ID automatically. If the user explicitly asks to start a fresh project thread, insert --new immediately after the directory once. Never reset just because of a failed request. Avoid concurrent calls for the same folder.
+
+Claude can read and search the project. Send a focused task and paths, avoid secrets, and ask Claude to check current files where earlier context may be stale. Codex handles authorized edits and tests. Do not claim Claude has edit access.
+
+Only use both if the user requested Neon too. For explicit project consensus, add project as an absolute directory string to every round brief below. Claude resumes the project session. Neon only gets the shared brief. Keep private project details and previous conversations out of shared summaries unless authorized.
 
 ## Consensus mode
 

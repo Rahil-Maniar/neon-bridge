@@ -66,3 +66,81 @@ test('invalid briefs fail before contacting providers', async () => {
     await assert.rejects(discuss(brief, simulate()), /round|Missing|Shorten/);
   }
 });
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { randomUUID } = require('node:crypto');
+const { projectFolder, projectChat } = require('../bridge/project');
+
+function fixture(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'project chat '));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const store = path.join(dir, 'store');
+  const chat = (send, fresh = false, folder = dir) => projectChat(folder, fresh, send, store);
+  return { dir, chat };
+}
+
+const success = id => ({ answer: JSON.stringify({ result: 'hello', session_id: id }) });
+
+test('first visit continues, subsequent visits pin a different session per folder', async t => {
+  const { dir, chat } = fixture(t);
+  const a = randomUUID(), b = randomUUID();
+  const other = fs.mkdtempSync(path.join(dir, 'another'));
+  const check = (args, id) => actual => {
+    assert.deepEqual(actual, args);
+    return success(id);
+  };
+  assert.equal((await chat(check(['--continue'], a))).answer, 'hello');
+  await chat(check(['--continue'], b), false, other);
+  await chat(check(['--resume', a], a));
+  await chat(check(['--resume', b], b), false, other);
+  const c = randomUUID();
+  await chat(check([], c), true);
+  await chat(check(['--resume', c], c));
+});
+
+test('a missing session is replaced once while other errors leave the pin intact', async t => {
+  const { chat } = fixture(t);
+  const a = randomUUID(), b = randomUUID();
+  await chat(() => success(a));
+  for (const failure of [{ failure: 'timeout', answer: '' }, { answer: 'bad json' },
+    { answer: JSON.stringify({ result: 'error', is_error: true, session_id: b }) }]) {
+    let calls = 0;
+    assert.ok((await chat(() => { calls++; return failure; })).failure);
+    assert.equal(calls, 1);
+  }
+  const calls = [];
+  await chat(args => {
+    calls.push(args);
+    return args.length ? { failure: 'exit 1', diagnostics: 'No conversation found with session ID: ' + a } : success(b);
+  });
+  assert.deepEqual(calls, [['--resume', a], []]);
+  await chat(args => { assert.deepEqual(args, ['--resume', b]); return success(b); });
+});
+
+test('overlapping project requests fail safely and a thrown error releases the lock', async t => {
+  const { chat } = fixture(t);
+  await assert.rejects(chat(async () => {
+    await assert.rejects(chat(() => success(randomUUID())), /busy/);
+    throw new Error('interrupted');
+  }), /interrupted/);
+  assert.equal((await chat(() => success(randomUUID()))).answer, 'hello');
+});
+
+test('project reads only apply to Claude, including in consensus rounds', async t => {
+  const { dir } = fixture(t);
+  const folder = projectFolder(dir);
+  const args = command('claude', folder)[1];
+  assert.equal(args[args.indexOf('--tools') + 1], 'Read,Glob,Grep');
+  assert.ok(args.includes('--restricted') && !args.includes('--no-session-persistence'));
+  const results = await main(['--project', dir, 'both', 'hello'], null, (target, prompt, cwd) => ({ target, cwd }));
+  assert.deepEqual(results, [{target: 'claude', cwd: folder}, {target: 'neon', cwd: undefined}]);
+  await discuss({ ...opening, project: dir }, async argv => {
+    assert.deepEqual(argv.slice(0, 3), ['--project', dir, 'both']);
+    assert.ok(!argv[3].includes(path.basename(dir)));
+    return simulate()(argv.slice(2));
+  });
+  await assert.rejects(main(['--project', dir, 'neon', 'hi']), /require claude/);
+  await assert.rejects(main(['--project', __filename, 'claude', 'hi']), /Not a project/);
+});

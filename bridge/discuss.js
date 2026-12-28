@@ -29,7 +29,9 @@ function vote(answer) {
 }
 
 async function discuss(brief, run = consult) {
-  const results = await run(['both', briefFor(brief)]);
+  const args = ['both', briefFor(brief)];
+  if (brief.project !== undefined) args.unshift('--project', brief.project);
+  const results = await run(args);
   const replies = results.map(({ target, answer, failure, diagnostics }) => ({
     target, answer, ...(failure ? { failure, diagnostics } : {}),
     vote: failure || brief.round === 1 ? null : vote(answer),
