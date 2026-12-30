@@ -6,6 +6,8 @@ Claude gets a `gemini-neon` skill. It can ask Neon for second opinions, hold mul
 
 It also gets a `gemini-image` skill: ask Claude for an image, pick one of the prompt options it drafts, and Gemini makes the image, which is saved to a folder you choose. Ask for changes and Gemini edits the same image.
 
+Claude can also [talk to **Codex**](#asking-codex-from-claude-code), alone or together with Neon, and Codex can [talk to Claude and Neon](#codex-integration).
+
 > **Unofficial.** This project is not affiliated with, endorsed by, or supported by Google or Anthropic. It automates the Gemini **web app** in a browser on your machine, which may conflict with Google's Terms of Service. Google can change or block this at any time, and automated use could put your account at risk. Use it at your own risk, for personal, low-volume use.
 
 ## How it works
@@ -103,6 +105,28 @@ Try **"Consensus mode with Claude and Neon. How should we handle retries?"** Thi
 Codex proposes a decision, gathers critiques, and shares a summary of each position with both reviewers. Claude and Neon then vote on the same revised wording. Codex evaluates their reasons and decides whether to endorse it too. If needed, Codex runs one more round. Expect two or three requests per provider for a completed discussion. A missing reply, a split vote or unresolved objections means there is no consensus.
 
 Project discussions reuse the Claude session. Other calls start fresh. The discussion shares the question, Codex proposal and relevant summaries across providers. Normal provider history and bridge logs still apply. The active Codex chat coordinates the rounds using `scripts/discuss.js`. It keeps no additional transcript on disk.
+
+## Asking Codex from Claude Code
+
+The `gemini-neon` skill also works in the other direction. In Claude Code, try:
+- *"Ask Codex what it thinks of this approach."*
+- *"Work with Codex on this project and review the retry logic."*
+- *"Consensus mode with Codex and Neon. How should we handle retries?"*
+
+```sh
+node bridge/consult.js codex "Review this idea..."
+node bridge/consult.js codex+neon "When should I use a queue?"
+node bridge/consult.js --project . codex "Check how requests are retried"
+node bridge/consult.js --project . --new codex "Start a separate review"
+```
+
+This needs a signed-in Codex CLI. The bridge checks `CODEX_BIN`, then `~/.local/bin`, then the CLI bundled with the Codex desktop app, then PATH. It was tested with Codex CLI 0.180 on Windows. An npm install on Windows needs `CODEX_BIN` set to the real `codex.exe`.
+
+One-shot questions run without a shell in an empty folder and are not saved. Project requests continue the latest Codex chat for that folder, or start one, and then stay on that chat. Its ID is kept under `NEON_BRIDGE_HOME/codex-projects`, and `--new` replaces it.
+
+Codex always runs in its read-only sandbox, without web search and without your Codex `config.toml`, MCP servers, apps, plugins or hooks. This means a model set in `config.toml` is not used. The sandbox blocks writes, but Codex can still read files outside the project folder, and what it reads is sent to OpenAI.
+
+In consensus mode Claude chairs the same rounds described above, with Codex and Neon voting. `discuss.js` takes `"chair": "claude"` in each round's brief for this. An optional `project` field gives Codex, not Neon, access to its project chat.
 
 ## Usage
 

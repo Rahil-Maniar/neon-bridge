@@ -144,3 +144,75 @@ test('project reads only apply to Claude, including in consensus rounds', async 
   await assert.rejects(main(['--project', dir, 'neon', 'hi']), /require claude/);
   await assert.rejects(main(['--project', __filename, 'claude', 'hi']), /Not a project/);
 });
+
+const { parseCodex } = require('../bridge/project');
+const events = (id, text) => ({ answer: [
+  { type: 'thread.started', thread_id: id },
+  { type: 'item.completed', item: { type: 'agent_message', text: 'Checking...' } },
+  { type: 'item.completed', item: { type: 'command_execution', aggregated_output: 'noise' } },
+  { type: 'item.completed', item: { type: 'agent_message', text } },
+  { type: 'turn.completed' },
+].map(e => JSON.stringify(e)).join('\n') });
+
+test('Codex is always read-only and only gets a shell for project work', async t => {
+  const { dir } = fixture(t);
+  for (const project of [undefined, dir]) {
+    const args = command('codex', project)[1];
+    assert.equal(args[args.indexOf('--sandbox') + 1], 'read-only');
+    assert.ok(args.includes('--ignore-user-config'));
+    assert.equal(args.includes('--ephemeral'), !project);
+    assert.equal(args.includes('shell_tool'), !project);
+  }
+});
+
+test('the last Codex message is the answer and failed turns are errors', () => {
+  const id = randomUUID();
+  assert.deepEqual(parseCodex(events(id, 'Final').answer), { session: id, text: 'Final', error: undefined });
+  assert.equal(parseCodex('{"type":"turn.failed","error":{"message":"usage limit"}}').error, 'usage limit');
+  assert.equal(parseCodex('not json').text, '');
+});
+
+test('Codex project chats are pinned per folder and replaced only when missing', async t => {
+  const { dir } = fixture(t);
+  const store = path.join(dir, 'store');
+  const chat = (send, fresh = false) => projectChat(dir, fresh, send, store, 'codex');
+  const a = randomUUID(), b = randomUUID();
+  const calls = [];
+  const first = await chat(args => { calls.push(args); return events(a, 'one'); });
+  assert.equal(first.answer, 'one');
+  const failed = await chat(args => {
+    calls.push(args);
+    return { ...events(b, 'partial'), answer: '{"type":"turn.failed","error":{"message":"usage limit"}}', failure: 'exit 1' };
+  });
+  assert.equal(failed.failure, 'usage limit');
+  await chat(args => {
+    calls.push(args);
+    return args.length ? { answer: '', failure: 'exit 1', diagnostics: 'Error: no rollout found for thread id ' + a + ' (code -32600)' } : events(b, 'two');
+  });
+  await chat(args => { calls.push(args); return events(b, 'three'); });
+  await chat(args => { calls.push(args); return events(randomUUID(), 'four'); }, true);
+  assert.deepEqual(calls, [['resume', '--last'], ['resume', a], ['resume', a], [], ['resume', b], []]);
+});
+
+test('Codex gets the project and Neon only the prompt', async t => {
+  const { dir } = fixture(t);
+  const results = await main(['--project', dir, 'codex+neon', 'hello'], null, (target, prompt, cwd) => ({ target, cwd }));
+  assert.deepEqual(results, [{ target: 'codex', cwd: projectFolder(dir) }, { target: 'neon', cwd: undefined }]);
+});
+
+test('Claude can chair a discussion with Codex and Neon', async () => {
+  const brief = { chair: 'claude', round: 2, question: 'Which?', claude: 'Choose A', codex: 'Consider B', neon: 'Prefer C' };
+  const reply = second => async ([target, prompt]) => {
+    assert.equal(target, 'codex+neon');
+    const data = JSON.parse(prompt.split('\n').at(-1));
+    assert.equal(data.claudeProposal, 'Choose A');
+    assert.deepEqual(data.previousViews, { codex: 'Consider B', neon: 'Prefer C' });
+    return [{ target: 'codex', answer: 'VOTE: AGREE' }, { target: 'neon', answer: 'VOTE: ' + second }];
+  };
+  const agreed = await discuss(brief, reply('AGREE'));
+  assert.equal(agreed.status, 'awaiting Claude review');
+  assert.equal(agreed.proposal, 'Choose A');
+  assert.equal((await discuss(brief, reply('REVISE'))).status, 'continue');
+  await assert.rejects(discuss({ ...brief, chair: 'neon' }, reply('AGREE')), /chair/);
+  await assert.rejects(discuss({ ...brief, claude: '' }, reply('AGREE')), /Missing claude/);
+});
