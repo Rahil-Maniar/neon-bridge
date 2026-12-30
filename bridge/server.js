@@ -566,7 +566,15 @@ async function ask({ requestId, session, prompt, attach = [], temp = false, mode
         if (!((await input.innerText().catch(() => '')) || '').trim()) break;
         const sendBtn = await firstVisible(page.locator(SEL.send));
         if (sendBtn && !(await sendBtn.isDisabled().catch(() => true))) {
-          await clickElement(page, sendBtn);
+          // Enter may finish submitting while the send button is being located.
+          // A disappearing button is normal if the editor cleared or a reply started.
+          try {
+            await sendBtn.click({ timeout: 2500 });
+          } catch (error) {
+            if ((await page.locator(SEL.resp).count()) > before ||
+                !(await input.innerText().catch(() => '')).trim()) break;
+            throw error;
+          }
           await pause(1000, 1500);
           if (!((await input.innerText().catch(() => '')) || '').trim()) break;
         }
