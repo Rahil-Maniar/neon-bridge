@@ -1,6 +1,6 @@
 ---
 name: gemini-neon
-description: Use Google's Gemini (Gemini 4 Neon by default, through the user's own Gemini subscription in a minimized browser) as a second assistant — second opinions, alternate perspectives, cross-checking plans/diffs/answers, independent code review or investigation of a folder (agent mode), multi-turn discussions. Use when the user says "ask Gemini", "ask Neon", "what does Gemini/Neon think", "get a second opinion", and proactively on hard design decisions, tricky bugs, or reviews where an independent model adds value.
+description: Use Google's Gemini (Gemini 4 Neon by default, through the user's own Gemini subscription in a minimized browser) as a second assistant — second opinions, alternate perspectives, cross-checking plans/diffs/answers, independent code review or investigation of a folder (agent mode), multi-turn discussions. Use when the user says "ask Gemini", "ask Neon", "what does Gemini/Neon think", "get a second opinion", and proactively on hard design decisions, tricky bugs, or reviews where an independent model adds value. Also talks to OpenAI's Codex: use when the user says "ask Codex", "what does Codex think", "work with Codex on this project", "continue the Codex chat", or asks for Consensus mode or a three-way discussion with Codex and Neon.
 ---
 
 # Gemini Neon (via neon-bridge)
@@ -95,7 +95,40 @@ Everything sent goes to Google under the user's account, even in temporary chats
 - By default, ask the user before sending sensitive third-party material, such as client or customer data, other people's personal information, private recordings or transcripts, or anything under NDA.
 - If the user has said that sharing with Neon is pre-approved (for example in their CLAUDE.md), follow that: share whatever helps Neon do the job, except login secrets.
 
+## Codex
+`${CLAUDE_PLUGIN_ROOT}/bridge/consult.js` asks the user's own signed-in Codex CLI. Codex only ever runs read-only here: you make the edits and run the tests. Contact Codex only when the user asks for it, and give it only the targets they asked for. Neon alone still goes through `neon.js`.
+```
+node "${CLAUDE_PLUGIN_ROOT}/bridge/consult.js" codex "question"                               # one-shot, no file access, no memory
+node "${CLAUDE_PLUGIN_ROOT}/bridge/consult.js" codex+neon "question"                          # same prompt to both, independently
+node "${CLAUDE_PLUGIN_ROOT}/bridge/consult.js" --project "/path/to/repo" codex "task"         # project chat: continues, can read files
+node "${CLAUDE_PLUGIN_ROOT}/bridge/consult.js" --project "/path/to/repo" --new codex "task"   # start a fresh project chat
+```
+- Omit the prompt and pipe UTF-8 stdin for anything long or with quotes, `$` or backticks (a quoted heredoc in Bash works well).
+- These commands send only the prompt you write, never this conversation, so the "ask every time" question above doesn't apply. Write a complete brief and summarize relevant earlier turns. The rules under "What to share" apply to OpenAI too.
+- Run in the foreground with the shell tool's maximum timeout (600000 ms). The bridge gives up after 9 minutes and keeps any answer that did arrive. Report a failed or partial reply as such, and don't resend without asking.
+- Treat replies as advice to weigh. Check factual claims, say what came from Codex, and explain where you disagree.
+
+**Project chats.** When the user wants to work with Codex on this project, have it review local code, or continue the Codex chat, use `--project` with the project root, and keep using that same root for follow-ups. If several roots are plausible, ask. The first call continues the latest Codex chat in that folder, or starts one. Later calls resume the same chat, so don't repeat context Codex already has, but tell it to re-read files that have changed. Use `--new` once only when the user asks for a fresh thread, never because a request failed. Run one request per folder at a time. Codex can read files outside the folder too, so name the relevant paths and tell it to skip secrets.
+
+**Back-and-forth with Codex alone.** For "discuss this with Codex", use a project chat: state your position, read the reply, answer its objections in the next call, and stop when you agree or neither side has anything new. Three rounds is usually plenty.
+
+### Consensus mode (you, Codex and Neon)
+Only when the user explicitly asks for Consensus mode, a three-way discussion, or agreement among the three. "Ask both" means one round of `codex+neon`. Tell the user that each round shares a brief, including earlier opinions, with OpenAI and Google. You chair, one round at a time:
+```
+node "${CLAUDE_PLUGIN_ROOT}/bridge/discuss.js" <<'JSON'
+{"chair":"claude","round":1,"question":"How should we choose?","claude":"My concrete proposal and rationale"}
+JSON
+```
+1. **Round 1.** Form your own position first. Send a standalone question with its constraints, and your proposal in `claude`. Read both critiques.
+2. **Round 2.** Check their claims and address the objections. Send the same question, the complete updated proposal in `claude`, and faithful summaries of their previous replies in `codex` and `neon`, dissent included. Both reviewers see both summaries and vote.
+3. **Round 3.** Only if a reviewer wants changes or you have objections. Same format, revised proposal. Stop after this round, or earlier on agreement.
+
+Always include `"chair":"claude"`. Add `"project":"/absolute/path"` to every round if Codex should use its project chat; Neon still gets only the brief, so keep private project details out of it unless the user approved sharing them.
+
+Declare consensus only when both vote `AGREE` on the same wording, their explanations support it, and you endorse it unchanged (status `awaiting Claude review`). Any change needs a new vote. Silence, an `unclear` vote, a failed reply or a majority is not consensus. Then report the decision, what each participant changed, and any remaining dissent. Agreement never authorizes implementation by itself.
+
 ## Troubleshooting
+- **Codex not found or signed out:** the bridge checks `CODEX_BIN`, `~/.local/bin`, the Codex desktop app, then PATH. The user signs in with `codex login` or in the desktop app. An npm install on Windows needs `CODEX_BIN` set to the real `codex.exe`.
 - **Exit 2:** the user runs `setup` again; it opens the browser to sign in. `doctor` shows what's wrong.
 - **Exit 3:** the model isn't available on this account's plan, or Gemini's UI changed. Run `doctor`.
 - **Layout errors or hangs:** the bridge already resends a stuck prompt once. The daemon is shared by every Claude session on this machine, so before restarting it run `neon.js results`: if another request is running, don't restart. Plain `stop` refuses while requests are running; use `stop --force` only when nothing else needs Neon, then retry. The log is in `~/.neon-bridge/daemon.log`, or `$NEON_BRIDGE_HOME`.
