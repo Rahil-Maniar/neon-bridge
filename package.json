@@ -1,6 +1,6 @@
 {
   "name": "neon-bridge",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Use Gemini 4 Neon from Claude Code (or any terminal) via your own Gemini subscription. Unofficial.",
   "private": true,
   "license": "MIT",
@@ -8,7 +8,7 @@
   "scripts": {
     "setup": "node bridge/neon.js setup",
     "doctor": "node bridge/neon.js doctor",
-    "test": "node --test test/agent.test.js test/chat.test.js test/jobs.test.js test/cli.test.js test/consult.test.js"
+    "test": "node --test test/agent.test.js test/chat.test.js test/jobs.test.js test/cli.test.js test/consult.test.js test/codex-chats.test.js"
   },
   "engines": { "node": ">=18" },
   "dependencies": {

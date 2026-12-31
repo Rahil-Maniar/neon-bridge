@@ -120,6 +120,17 @@ node bridge/consult.js --project . codex "Check how requests are retried"
 node bridge/consult.js --project . --new codex "Start a separate review"
 ```
 
+Claude can also browse your Codex projects. Ask *"Show my Codex projects"* or *"What did I work on in the last Codex chat for this project?"*
+
+```sh
+node bridge/codex-chats.js projects          # folders with Codex chats
+node bridge/codex-chats.js list .            # chats in one project
+node bridge/codex-chats.js read ID           # what you and Codex said
+node bridge/consult.js --project . --chat ID codex "Pick up where we left off"
+```
+
+Browsing reads local records through Codex's own app server and changes nothing. Tool output is left out and secret-looking values are redacted, though not every secret is recognized. Whatever Claude reads goes to Anthropic. Continuing a chat you started in the Codex app leaves it read-only with approvals off, so check its permissions when you return to it. Regular ChatGPT chats are not covered.
+
 This needs a signed-in Codex CLI. The bridge checks `CODEX_BIN`, then `~/.local/bin`, then the CLI bundled with the Codex desktop app, then PATH. It was tested with Codex CLI 0.180 on Windows. An npm install on Windows needs `CODEX_BIN` set to the real `codex.exe`.
 
 One-shot questions run without a shell in an empty folder and are not saved. Project requests continue the latest Codex chat for that folder, or start one, and then stay on that chat. Its ID is kept under `NEON_BRIDGE_HOME/codex-projects`, and `--new` replaces it.

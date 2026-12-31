@@ -1,9 +1,26 @@
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const { HOME } = require('./config');
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+function codexBin() {
+  if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
+  const name = process.platform === 'win32' ? 'codex.exe' : 'codex';
+  const found = [path.join(os.homedir(), '.local', 'bin', name)];
+  if (process.platform === 'darwin') found.push('/Applications/Codex.app/Contents/Resources/codex');
+  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
+    // The desktop app keeps its CLI in a folder that is renamed on every update.
+    const root = path.join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
+    try {
+      found.push(...fs.readdirSync(root).map(dir => path.join(root, dir, name)).filter(f => fs.existsSync(f))
+        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs));
+    } catch {}
+  }
+  return found.find(f => fs.existsSync(f)) || 'codex';
+}
 
 function projectFolder(dir) {
   if (typeof dir !== 'string' || !dir.trim()) throw new Error('Expected a project directory');
@@ -51,7 +68,7 @@ const CLIENTS = {
 
 // Let the client locate the first conversation. Pin the returned ID so unrelated
 // future chats in the same folder never take over an established collaboration.
-async function projectChat(folder, fresh, send, store, target = 'claude') {
+async function projectChat(folder, fresh, send, store, target = 'claude', chat) {
   const client = CLIENTS[target];
   store ??= path.join(HOME, client.store);
   const key = process.platform === 'win32' ? folder.toLowerCase() : folder;
@@ -65,15 +82,15 @@ async function projectChat(folder, fresh, send, store, target = 'claude') {
     throw new Error('Project chat busy. If interrupted, verify the PID before removing ' + lock);
   }
   try {
-    let id;
-    if (!fresh && fs.existsSync(file)) {
+    let id = chat;
+    if (!id && !fresh && fs.existsSync(file)) {
       id = JSON.parse(fs.readFileSync(file, 'utf8')).session;
       if (typeof id !== 'string' || !uuid.test(id)) throw new Error('Invalid ' + client.name + ' session. Use --new to reset.');
     }
     let mode = fresh ? 'new' : id ? 'resume' : 'continue';
     let result = await send(id ? client.resume(id) : fresh ? [] : client.latest);
     // Only retry a definite lookup failure, never a timeout or provider error.
-    if (id && result.failure && client.missing(id, result)) {
+    if (id && !chat && result.failure && client.missing(id, result)) {
       result = await send([]);
       mode = 'replaced missing session';
     }
@@ -94,4 +111,4 @@ async function projectChat(folder, fresh, send, store, target = 'claude') {
   }
 }
 
-module.exports = { projectFolder, projectChat, parseCodex };
+module.exports = { projectFolder, projectChat, parseCodex, codexBin, uuid };
