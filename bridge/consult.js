@@ -5,7 +5,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { HOME } = require('./config');
-const { projectFolder, projectChat, parseCodex } = require('./project');
+const { projectFolder, projectChat, parseCodex, codexBin, uuid } = require('./project');
 
 const TARGETS = {
   claude: ['claude'], codex: ['codex'], neon: ['neon'],
@@ -14,22 +14,6 @@ const TARGETS = {
 const LABELS = { claude: 'Claude Code', codex: 'Codex', neon: 'Gemini Neon' };
 // Claude Code's shell tool stops after 10 minutes, so finish first and keep partial answers.
 const TIMEOUT = process.env.CLAUDECODE ? 540000 : 720000;
-
-function codexBin() {
-  if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
-  const name = process.platform === 'win32' ? 'codex.exe' : 'codex';
-  const found = [path.join(os.homedir(), '.local', 'bin', name)];
-  if (process.platform === 'darwin') found.push('/Applications/Codex.app/Contents/Resources/codex');
-  if (process.platform === 'win32' && process.env.LOCALAPPDATA) {
-    // The desktop app keeps its CLI in a folder that is renamed on every update.
-    const root = path.join(process.env.LOCALAPPDATA, 'OpenAI', 'Codex', 'bin');
-    try {
-      found.push(...fs.readdirSync(root).map(dir => path.join(root, dir, name)).filter(f => fs.existsSync(f))
-        .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs));
-    } catch {}
-  }
-  return found.find(f => fs.existsSync(f)) || 'codex';
-}
 
 function codexCommand(project) {
   // MCP servers, apps, plugins and hooks run outside the sandbox, so leave them all out.
@@ -56,7 +40,7 @@ function command(target, project) {
   return [exe, ['-p', '--safe-mode', '--tools', '', '--strict-mcp-config', '--no-session-persistence']];
 }
 
-async function ask(target, prompt, project, fresh) {
+async function ask(target, prompt, project, fresh, chat) {
   const [exe, args] = command(target, project);
   let cwd = project;
   if (target === 'codex' && !project) {
@@ -65,7 +49,7 @@ async function ask(target, prompt, project, fresh) {
     fs.mkdirSync(cwd, { recursive: true });
   }
   const send = extra => execute(target, prompt, exe, args.concat(extra), cwd);
-  if (project) return projectChat(project, fresh, send, undefined, target);
+  if (project) return projectChat(project, fresh, send, undefined, target, target === 'codex' ? chat : undefined);
   const result = await send([]);
   return target === 'codex' ? readCodex(result) : result;
 }
@@ -90,26 +74,29 @@ function execute(target, prompt, exe, args, cwd) {
   });
 }
 
-async function main([target, ...words], input = process.stdin, run = ask) {
-  let project, fresh = false;
+async function main([target, ...words], input = process.stdin, run = ask, check = require('./codex-chats').checkChat) {
+  let project, chat, fresh = false;
   if (target === '--project') {
     project = projectFolder(words.shift());
     if (words[0] === '--new') { fresh = true; words.shift(); }
+    else if (words[0] === '--chat') { chat = words.splice(0, 2)[1]; if (!uuid.test(chat)) throw new Error('Expected a chat ID after --chat'); }
     target = words.shift();
     if (target === 'neon') throw new Error('Project sessions require claude, codex, both or codex+neon');
   }
   if (!Object.keys(TARGETS).includes(target)) {
-    throw new Error('Usage: node consult.js [--project DIR [--new]] claude|codex|neon|both|codex+neon [prompt] (or pipe UTF-8 text)');
+    throw new Error('Usage: node consult.js [--project DIR [--new | --chat ID]] claude|codex|neon|both|codex+neon [prompt] (or pipe UTF-8 text)');
   }
+  if (chat && !TARGETS[target].includes('codex')) throw new Error('--chat requires codex or codex+neon');
   let prompt = words.join(' ');
   if (!words.length && !input.isTTY) {
     input.setEncoding('utf8');
     for await (const chunk of input) prompt += chunk;
   }
   if (!prompt.trim()) throw new Error('Empty prompt');
+  if (chat) await check(chat, project);
   return Promise.all(TARGETS[target].map(async t => {
     try {
-      return await run(t, prompt, t === 'neon' ? undefined : project, fresh);
+      return await run(t, prompt, t === 'neon' ? undefined : project, fresh, chat);
     } catch (error) {
       return { target: t, answer: '', failure: error.message };
     }
